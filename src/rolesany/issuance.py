@@ -64,7 +64,12 @@ def _fail(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    # The stage at which the request is refused has still been walked, so the
+    # stage table ends on that stage (inclusive).
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
+    # A refusal never carries an expiry or a credential.
+    result["expires"] = None
+    result["credential"] = None
     return result
 
 
@@ -79,8 +84,7 @@ def anchors(anchor=None):
 
 def profiles(profile=DEFAULT_PROFILE):
     """Report the duration ceiling, role and required tags of a profile."""
-    _profile(profile)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = _profile(profile)
     return {
         "profile": profile,
         "max_duration": entry["max_duration"],
@@ -91,41 +95,61 @@ def profiles(profile=DEFAULT_PROFILE):
 
 
 def parse_arn(text):
-    """Split an ARN into six fields, keeping colons inside the resource."""
-    parts = str(text).split(":")
+    """Split an ARN into at most six fields, keeping colons in the resource."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    # maxsplit=5 yields at most six segments: every colon after the fifth one
+    # stays inside the resource (e.g. role/path:name).
+    parts = str(text).split(":", 5)
     if len(parts) != 6:
         raise ValueError(ERROR)
-    if parts[0] != "arn" or not parts[1] or not parts[4]:
+    arn_tag, partition, service, region, account, resource = parts
+    if arn_tag != "arn" or not partition or not service or not account:
+        raise ValueError(ERROR)
+    kind, slash, resource_name = resource.partition("/")
+    if kind not in ("role", "user") or not slash or not resource_name:
         raise ValueError(ERROR)
     return {
-        "partition": parts[1],
-        "service": parts[2],
-        "region": parts[3],
-        "account": parts[4],
-        "resource": parts[5],
+        "partition": partition,
+        "service": service,
+        "region": region,
+        "account": account,
+        "resource": resource,
     }
 
 
 def encode_request(request):
     """Write the six byte request blob."""
-    anchor = str(request["anchor"])
-    profile = str(request["profile"])
-    role = str(request["role"])
+    try:
+        anchor = str(request["anchor"])
+        profile = str(request["profile"])
+        role = str(request["role"])
+        duration = int(request["duration"])
+        mask = _tag_mask(request["tags"])
+    except (KeyError, TypeError, ValueError):
+        # Any shape/conversion problem is a format error of the fixed blob.
+        raise ValueError(ERROR) from None
     if anchor not in ANCHOR_CODES or profile not in PROFILE_CODES:
         raise ValueError(ERROR)
     if role not in ROLE_CODES:
         raise ValueError(ERROR)
-    duration = int(request["duration"])
+    # The duration field is exactly two bytes: out of range is a format
+    # error, never an OverflowError from the integer conversion.
+    if not 0 <= duration <= MAX_DURATION_FIELD:
+        raise ValueError(ERROR)
     return (
         bytes([ANCHOR_CODES[anchor], PROFILE_CODES[profile], ROLE_CODES[role]])
         + duration.to_bytes(2, "big")
-        + bytes([_tag_mask(request["tags"])])
+        + bytes([mask])
     )
 
 
 def decode_request(blob):
     """Read the six byte request blob, refusing unknown codes."""
-    data = bytes(blob)
+    try:
+        data = bytes(blob)
+    except (TypeError, ValueError):
+        raise ValueError(ERROR) from None
     if len(data) != BLOB_LEN:
         raise ValueError(ERROR)
     if data[0] not in (1, 2) or data[1] not in (1, 2) or data[2] not in (1, 2, 3):
@@ -151,11 +175,17 @@ def issue(request, now=0):
     """Mint a credential for a request that already passed the checks."""
     profile = str(request["profile"])
     entry = _profile(profile)
+    anchor = str(request["anchor"])
+    role = str(request["role"])
+    if anchor not in ANCHORS or not ANCHORS[anchor]["enabled"]:
+        raise ValueError(ERROR)
+    if role != entry["role"]:
+        raise ValueError(ERROR)
     seconds = clamp_duration(request["duration"], profile)
     body = "%s|%s|%s|%d|%d" % (
-        str(request["anchor"]),
+        anchor,
         profile,
-        str(request["role"]),
+        role,
         int(now),
         seconds,
     )
@@ -163,12 +193,19 @@ def issue(request, now=0):
         "key": _digest(b"rolesany-credential", body.encode("ascii"))[:32].hex(),
         "expires": int(now) + seconds,
         "duration": seconds,
-        "account": ANCHORS[str(request["anchor"])]["account"],
+        "account": ANCHORS[anchor]["account"],
     }
 
 
 def evaluate(request, now):
-    """Run the whole issuance gate against one request."""
+    """Run the whole issuance gate against one request.
+
+    The walk is strictly ordered parse -> anchor -> role -> duration -> tags
+    -> settle.  The first refusing stage stops the walk: the stage table holds
+    exactly the stages walked (including the refusing one), and the result
+    carries neither an expiry nor a credential.  The same input always yields
+    the same result.
+    """
     result = {
         "state": "rejected",
         "stage": "parse",
@@ -177,6 +214,9 @@ def evaluate(request, now):
         "expires": None,
         "credential": None,
     }
+
+    # Stage 1 — parse: the request has the fixed six-field shape, every code is
+    # known and the duration fits the two-byte field.
     try:
         anchor = str(request["anchor"])
         profile = str(request["profile"])
@@ -188,19 +228,40 @@ def evaluate(request, now):
         return _fail(result, "parse", "malformed_request")
     if anchor not in ANCHOR_CODES or profile not in PROFILE_CODES:
         return _fail(result, "parse", "malformed_request")
-    if role not in ROLE_CODES or not 1 <= duration <= MAX_DURATION_FIELD:
+    if role not in ROLE_CODES or not 0 <= duration <= MAX_DURATION_FIELD:
         return _fail(result, "parse", "malformed_request")
     if not 0 <= stamp <= 0xFFFFFFFF:
         return _fail(result, "parse", "malformed_request")
-    entry = PROFILES[profile]
-    result["expires"] = int(stamp) + duration
-    if duration < MIN_DURATION or duration > entry["max_duration"] + 60:
+
+    definition = PROFILES[profile]
+
+    # Stage 2 — anchor: the anchor row must exist and its enabled flag must be
+    # set; mere existence of the row is not enough (ta-2 is disabled).
+    anchor_entry = ANCHORS.get(anchor)
+    if anchor_entry is None or not anchor_entry["enabled"]:
+        return _fail(result, "anchor", "anchor_disabled")
+
+    # Stage 3 — role: the profile hard-codes its role; the request role must
+    # match it exactly.  The role is not a free parameter.
+    if role != definition["role"]:
+        return _fail(result, "role", "role_mismatch")
+
+    # Stage 4 — duration: one minute (60s) inclusive up to the profile's own
+    # ceiling (standard 3600s, emergency 900s), inclusive.  No grace.
+    if duration < MIN_DURATION or duration > definition["max_duration"]:
         return _fail(result, "duration", "duration_out_of_range")
-    missing = [name for name in entry["required"] if name not in TAGS]
+
+    # Stage 5 — tags: every required tag must be present; extra tags are fine.
+    missing = [name for name in definition["required"] if name not in tags]
     if missing:
         return _fail(result, "tags", "missing_tag")
-    minted = issue({"anchor": anchor, "profile": profile, "role": role,
-                    "duration": duration, "tags": tags}, stamp)
+
+    # Stage 6 — settle: all gates passed, mint the credential.
+    minted = issue(
+        {"anchor": anchor, "profile": profile, "role": role,
+         "duration": duration, "tags": tags},
+        stamp,
+    )
     result["state"] = "issued"
     result["stage"] = "settle"
     result["stages"] = list(STAGES)
